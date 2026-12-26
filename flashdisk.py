@@ -1,7 +1,8 @@
 #!/usr/bin/python3
-"""Flash drive app: copy a drive's files to this PC, wipe it, format it. udisks2 does the privileged work."""
+"""Flash drive app: copy a drive's files to this PC, wipe, format and test it. udisks2 does the privileged work."""
 import contextlib
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -27,6 +28,8 @@ FORMATS = {
 }
 # shortcut: one label rule for every format, the strictest (FAT); split it when someone needs longer names
 LABEL = re.compile(r"[A-Za-z0-9 _-]{0,11}")
+MIB = 1 << 20
+TEST_FILE = 256  # MiB. FAT32 cannot hold files over 4 GiB, and early checks run once per file
 bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
 
 
@@ -73,6 +76,7 @@ def load(path, objs):
         path=path, dev=text(block["Device"]), size=block["Size"], volumes=volumes, lost=lost,
         name=f"{drive['Vendor']} {drive['Model']}".strip() or "Drive",
         mounts=[(path, m) for m in whole] + [(v.path, m) for v in volumes for m in v.mounts],
+        off="Eject" if drive["Ejectable"] else "PowerOff",  # powering off a card reader would take the reader away too
         # changes whenever the stick or card is swapped, even if it gets the same /dev name
         id=(block["Drive"], drive["Id"], drive["TimeDetected"], drive["TimeMediaDetected"], block["Size"]))
 
@@ -107,22 +111,34 @@ def stay_awake():
 
 
 def duration(seconds):
-    minutes = max(1, round(seconds / 60))
-    return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
+    minutes = round(seconds / 60)
+    return ("under a minute" if minutes < 1 else f"about {minutes} min" if minutes < 60 else
+            f"about {minutes // 60} h {minutes % 60} min")
+
+
+def test_data(seed):
+    return random.Random(seed).randbytes(MIB)
 
 
 class Job:
     def __init__(self, report):
-        self.report, self.stopped, self.rsync, self.dest = report, False, None, None
+        self.report, self.stopped, self.rsync = report, False, None
+        self.dest, self.copied, self.reported = None, False, 0
 
     def stop(self):
         self.stopped = True
         if self.rsync:
             self.rsync.terminate()
 
-    def check(self):
+    def check(self, message="Nothing was erased."):
         if self.stopped:
-            raise RuntimeError("Stopped. Nothing was erased.")
+            raise RuntimeError(f"Stopped. {message}")
+
+    def progress(self, what, part, started):
+        if part and time.monotonic() - self.reported > 0.5:
+            self.reported = time.monotonic()
+            left = (time.time() - started) * (1 - part) / part
+            self.report(f"{what} {part:.0%}, {duration(left)} left", part)
 
     def copy(self, d, base):
         """Copy every volume into a new folder. Raises unless every file made it: a format may follow."""
@@ -149,6 +165,7 @@ class Job:
                     call(v.path, FS, "Unmount", "(a{sv})", {})
         self.report("Finishing the copy…", None)
         os.sync()
+        self.copied = True
         return dest
 
     def rsync_volume(self, v, src, target):
@@ -169,14 +186,23 @@ class Job:
             self.check()
             raise RuntimeError("Some files could not be copied, so nothing was erased.\n" + "\n".join(errors[:3]))
 
+    def unmount(self, d, otherwise):
+        now = next((x for x in drives() if x.id == d.id), None)
+        if not now:
+            raise RuntimeError(f"The drive was unplugged or swapped. {otherwise}")
+        for path, _ in now.mounts:
+            call(path, FS, "Unmount", "(a{sv})", {})
+        return now
+
+    def eject(self, d):
+        self.unmount(d, "Pick it again.")
+        with contextlib.suppress(GLib.Error):  # many sticks cannot do it, unmounted is already safe
+            call(d.id[0], DRIVE, d.off, "(a{sv})", {})
+
     def format(self, d, fs, label, wipe=False):
         self.check()
         self.report("Formatting… do not unplug the drive", None)
-        now = next((x for x in drives() if x.id == d.id), None)
-        if not now:
-            raise RuntimeError("The drive was unplugged or swapped. Nothing was erased, pick it again.")
-        for path, _ in now.mounts:
-            call(path, FS, "Unmount", "(a{sv})", {})
+        self.unmount(d, "Nothing was erased, pick it again.")
         yes = GLib.Variant("b", True)
         # MBR is what TVs, radios and old Windows read, but it ends at 2 TiB
         table, options = "dos" if d.size < 2 << 40 else "gpt", {"tear-down": yes}
@@ -202,15 +228,73 @@ class Job:
                     if self.stopped:
                         with contextlib.suppress(GLib.Error):  # it may have just ended by itself
                             call(path, JOB, "Cancel", "(a{sv})", {})
-                    elif part := job["Progress"]:
-                        left = (time.time() - job["StartTime"] / 1e6) * (1 - part) / part
-                        self.report(f"Wiping… {part:.0%}, about {duration(left)} left", part)
+                    else:
+                        self.progress("Wiping…", job["Progress"], job["StartTime"] / 1e6)
         try:
             erase.result()
         except GLib.Error as e:
             raise RuntimeError(f"{'Stopped. ' if self.stopped else ''}The wipe did not finish, so old files may "
                                f"still be recoverable. Format the drive before you use it again.\n{why(e)}")
         self.report("Formatting… do not unplug the drive", None)
+
+    def test(self, d):
+        """Fill the freshly formatted drive with known data and read it back. Returns how many bytes were tested.
+
+        A fake drive claims more than it has: what goes past its real size is dropped or lands on older data.
+        Earlier data is spot-checked after every file, so a fake "2 TB" stick is caught soon after its real size.
+        """
+        volume = self.unmount(d, "The test did not run.").volumes[0].path
+        seed, written, problem = time.time_ns(), 0, None
+
+        def mount():
+            return os.path.join(call(volume, FS, "Mount", "(a{sv})", {})[0], "capacity-test")
+
+        def good(n):
+            self.check("The drive is formatted, but the test did not finish.")
+            with open(os.path.join(folder, str(n // TEST_FILE)), "rb") as f:
+                f.seek(n % TEST_FILE * MIB)
+                return f.read(MIB) == test_data(seed + n)
+
+        folder = mount()
+        try:
+            os.mkdir(folder)
+            # the last 2 % stay free for the file system's own tables
+            total, started = shutil.disk_usage(folder).free * 98 // 100 // MIB, time.time()
+            while written < total and not problem:
+                new = range(written, min(written + TEST_FILE, total))
+                with open(os.path.join(folder, str(written // TEST_FILE)), "wb") as f:
+                    for n in new:
+                        self.check("The drive is formatted, but the test did not finish.")
+                        f.write(test_data(seed + n))
+                        self.progress("Testing 1 of 2, writing…", n / total, started)
+                    f.flush()
+                    os.fsync(f.fileno())
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)  # read it from the drive, not from RAM
+                written = new.stop
+                sample = [*range(min(4, written)), *random.sample(range(written), min(8, written)),
+                          *random.sample(new, min(4, len(new)))]
+                if not all(good(n) for n in sample):
+                    problem = f"lost data after about {GLib.format_size(written * MIB)}"
+            if not problem:
+                call(volume, FS, "Unmount", "(a{sv})", {})  # nothing may come from RAM in the final read
+                folder, started = mount(), time.time()
+                for n in range(total):
+                    if not good(n):
+                        problem = "part of the data came back wrong"
+                        break
+                    self.progress("Testing 2 of 2, reading back…", n / total, started)
+        except (OSError, GLib.Error) as e:
+            if not any(x.id == d.id for x in drives()):
+                raise RuntimeError("The drive disconnected during the test. If you did not unplug it, it is faulty.")
+            problem = f"failed after about {GLib.format_size(written * MIB)} ({why(e)})"
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+            with contextlib.suppress(GLib.Error):
+                call(volume, FS, "Unmount", "(a{sv})", {})
+        if problem:
+            raise RuntimeError(f"This drive is fake or broken. It claims {GLib.format_size(d.size)}, but {problem}. "
+                               "Do not keep anything on it.")
+        return total * MIB
 
 
 def why(e):
@@ -237,7 +321,8 @@ class Window(Adw.ApplicationWindow):
         self.list = Adw.PreferencesGroup(title="Drive")
 
         self.copy_row = Adw.ExpanderRow(title="Copy files to this PC", show_enable_switch=True, enable_expansion=False)
-        self.folder_row = Adw.ActionRow(title="Save to", subtitle=GLib.markup_escape_text(self.folder), activatable=True)
+        self.folder_row = Adw.ActionRow(title="Save to", subtitle=GLib.markup_escape_text(self.folder),
+                                        activatable=True)
         self.folder_row.add_suffix(Gtk.Image(icon_name="folder-open-symbolic"))
         self.folder_row.connect("activated", self.pick_folder)
         self.copy_row.add_row(self.folder_row)
@@ -251,6 +336,9 @@ class Window(Adw.ApplicationWindow):
         self.wipe_row = Adw.SwitchRow(title="Wipe completely",
                                       subtitle="Overwrites the whole drive with zeros, can take hours")
         self.format_row.add_row(self.wipe_row)
+        self.test_row = Adw.SwitchRow(title="Test for fake capacity",
+                                      subtitle="Fills the drive and reads it back, can take hours")
+        self.format_row.add_row(self.test_row)
         actions = Adw.PreferencesGroup(title="What to do")
         actions.add(self.copy_row)
         actions.add(self.format_row)
@@ -277,6 +365,7 @@ class Window(Adw.ApplicationWindow):
         self.fs_row.connect("notify::selected", self.update)
         self.name_row.connect("changed", self.update)
         self.wipe_row.connect("notify::active", self.update)
+        self.test_row.connect("notify::active", self.update)
         self.connect("close-request", self.closing)
         bus.signal_subscribe(UD, None, None, None, None, Gio.DBusSignalFlags.NONE, self.changed)
         self.refresh()
@@ -303,6 +392,11 @@ class Window(Adw.ApplicationWindow):
             check.connect("toggled", self.choose, d)
             row.add_prefix(check)
             row.set_activatable_widget(check)
+            eject = Gtk.Button(icon_name="media-eject-symbolic", tooltip_text="Unplug safely",
+                               valign=Gtk.Align.CENTER, css_classes=["flat"])
+            eject.update_property([Gtk.AccessibleProperty.LABEL], [f"Unplug {d.name} safely"])
+            eject.connect("clicked", self.eject, d)
+            row.add_suffix(eject)
             self.rows.append(row)
         if not found:
             self.rows.append(Adw.ActionRow(title="Plug in a flash drive", subtitle="It will show up here by itself"))
@@ -322,9 +416,10 @@ class Window(Adw.ApplicationWindow):
         self.name_row.set_title("Drive name (optional)" if name_ok else "Use plain letters, digits, spaces, - and _")
         (self.name_row.remove_css_class if name_ok else self.name_row.add_css_class)("error")
         self.form.set_sensitive(not self.job)
-        wipe = fmt and self.wipe_row.get_active()
-        erase = ("copy, then " if copy else "") + ("wipe and format" if wipe else "format")
-        self.button.set_label("Stop" if self.job else erase.capitalize() if fmt or not copy else "Copy files")
+        steps = ["copy"] * copy + fmt * (["wipe"] * self.wipe_row.get_active() + ["format"] +
+                                         ["test"] * self.test_row.get_active())
+        self.button.set_label("Stop" if self.job else " and ".join(
+            filter(None, [", ".join(steps[:-1]), *steps[-1:]])).capitalize() or "Format")
         self.button.set_css_classes(["pill"] if self.job else
                                     ["pill", "destructive-action" if fmt else "suggested-action"])
         self.button.set_sensitive(bool(self.job or self.selected and (copy or fmt) and (name_ok or not fmt)))
@@ -346,45 +441,70 @@ class Window(Adw.ApplicationWindow):
             return
         d, copy = self.selected, self.folder if self.copy_row.get_enable_expansion() else None
         if not self.format_row.get_enable_expansion():
-            return self.start(d, copy, None, "", False)
+            return self.start(lambda job: self.run(job, d, copy))
         fs, label = self.formats[self.fs_row.get_selected()], self.name_row.get_text().strip()
-        wipe = self.wipe_row.get_active()
-        content = "\n".join([v.info for v in d.volumes] + d.lost) or "The drive looks empty."
+        wipe, test = self.wipe_row.get_active(), self.test_row.get_active()
+        text = ["\n".join([v.info for v in d.volumes] + d.lost) or "The drive looks empty."]
         if copy:
-            content += f"\n\nThe files are first copied to {copy}. If any file fails to copy, nothing is erased."
+            text.append(f"The files are first copied to {copy}. If any file fails to copy, nothing is erased.")
             if d.lost:
-                content += "\n\nThese cannot be copied and will be lost:\n" + "\n".join(d.lost)
+                text.append("These cannot be copied and will be lost:\n" + "\n".join(d.lost))
         if wipe:
-            content += ("\n\nThe whole drive is overwritten, so normal recovery tools will find nothing. "
-                        "This can take hours, keep the drive plugged in.")
+            text.append("The whole drive is overwritten, so normal recovery tools will find nothing.")
+        if test:
+            text.append("After formatting, the drive is filled with test files, read back and emptied again.")
+        if wipe or test:
+            text.append("This can take hours, keep the drive plugged in.")
+        text.append(f"New format: {FORMATS[fs][0]}")
         dialog = Adw.AlertDialog(heading=f"{'Wipe' if wipe else 'Erase'} {d.name}, {GLib.format_size(d.size)}?",
-                                 body=f"{content}\n\nNew format: {FORMATS[fs][0]}", default_response="cancel",
-                                 close_response="cancel")
+                                 body="\n\n".join(text), default_response="cancel", close_response="cancel")
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("erase", (("copy and " if copy else "") + ("wipe" if wipe else "erase")).capitalize())
         dialog.set_response_appearance("erase", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.connect("response::erase", lambda *_: self.start(d, copy, fs, label, wipe))
+        dialog.connect("response::erase",
+                       lambda *_: self.start(lambda job: self.run(job, d, copy, fs, label, wipe, test)))
         dialog.present(self)
 
-    def start(self, d, copy, fs, label, wipe):
+    def eject(self, _button, d):
+        def task(job):
+            GLib.idle_add(self.button.set_sensitive, False)
+            job.eject(d)
+            return GLib.markup_escape_text(f"You can unplug {d.name}.")
+        self.start(task)
+
+    def run(self, job, d, copy, fs=None, label="", wipe=False, test=False):
+        """Everything one press of the button does. Runs in the thread, returns the final message as markup."""
+        done = []
+        if copy:
+            dest = job.copy(d, copy)
+            done.append(f'Files copied to <a href="{GLib.markup_escape_text(GLib.filename_to_uri(dest))}">'
+                        f"{GLib.markup_escape_text(dest)}</a>.")
+        if fs:
+            if not wipe:  # a wipe can be stopped, a format takes seconds
+                GLib.idle_add(self.button.set_sensitive, False)
+            job.format(d, fs, label, wipe)
+            done.append(f"{'Wiped and formatted' if wipe else 'Formatted'} as {FORMATS[fs][0]}.")
+            if test:
+                GLib.idle_add(self.button.set_sensitive, True)
+                done.append(f"Test passed: {GLib.format_size(job.test(d))} written and read back.")
+        done.append("You can unplug the drive." if fs or not d.mounts else
+                    "Press the eject button before you unplug the drive.")
+        return "\n".join(done)
+
+    def start(self, task):
         self.job = job = Job(lambda *a: GLib.idle_add(self.progress, *a))
         self.progress("Starting…", None)
         self.update()
 
         def work():
-            dest = None
             try:
                 with stay_awake():
-                    dest = job.copy(d, copy) if copy else None
-                    if fs:
-                        if not wipe:  # a wipe can be stopped, a format takes seconds
-                            GLib.idle_add(self.button.set_sensitive, False)
-                        job.format(d, fs, label, wipe)
-                GLib.idle_add(self.finish, None, d, dest, fs, wipe)
+                    message = task(job)
+                GLib.idle_add(self.finish, message, False)
             except Exception as e:
-                where = (f"\nYour files are safe in {dest}" if dest else
-                         f"\nThe unfinished copy is in {job.dest}" if job.dest else "")
-                GLib.idle_add(self.finish, why(e) + where, d, None, fs, wipe)
+                where = ("" if not job.dest else f"\nYour files are safe in {job.dest}" if job.copied else
+                         f"\nThe unfinished copy is in {job.dest}")
+                GLib.idle_add(self.finish, why(e) + where, True)
         threading.Thread(target=work).start()
 
     def progress(self, message, fraction):
@@ -397,21 +517,15 @@ class Window(Adw.ApplicationWindow):
         (self.status.set_markup if markup else self.status.set_text)(message)
         self.status.set_visible(True)
 
-    def finish(self, error, d, dest, fs, wipe):
+    def finish(self, message, failed):
         self.job = None
         self.bar.set_visible(False)
         self.refresh()
-        if error:
-            return self.say(error, ["error"])
-        done = []
-        if dest:
-            done.append(f'Files copied to <a href="{GLib.markup_escape_text(GLib.filename_to_uri(dest))}">'
-                        f"{GLib.markup_escape_text(dest)}</a>.")
-        if fs:
-            done.append(f"{'Wiped and formatted' if wipe else 'Formatted'} as {FORMATS[fs][0]}.")
-        if fs or not d.mounts:
-            done.append("You can unplug the drive.")
-        self.say("\n".join(done), ["success"], markup=True)
+        self.say(message, ["error" if failed else "success"], markup=not failed)
+        if not self.is_active():
+            note = Gio.Notification.new("Flash drive: something went wrong" if failed else "Flash drive: done")
+            note.set_body(self.status.get_text())
+            self.get_application().send_notification("finished", note)
 
     def closing(self, _window):
         if self.job:
