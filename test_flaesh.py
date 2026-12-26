@@ -46,7 +46,7 @@ def vm(part, tmp):
                  "-drive", f"file={tmp}/internal,format=raw,if=virtio",
                  "-kernel", f"/usr/lib/modules/{os.uname().release}/vmlinuz", "-append",
                  "root=host rootfstype=virtiofs ro console=ttyS0 loglevel=1 panic=-1 "
-                 f"init={HERE}/test_usb_toolkit.py -- {part}"],
+                 f"init={HERE}/test_flaesh.py -- {part}"],
                 stdin=subprocess.DEVNULL, stdout=console, stderr=console)
             end = time.monotonic() + 60
             while qemu.poll() is None:
@@ -111,7 +111,7 @@ def guest(part):
     user = os.stat(HERE).st_uid
     os.seteuid(user)  # the bus remembers who opened the connection, the import does that
     try:
-        import usb_toolkit as f
+        import flaesh as f
     finally:
         os.seteuid(0)
 

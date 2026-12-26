@@ -1,5 +1,8 @@
 #!/usr/bin/python3
-"""USB Toolkit: copy a USB drive's files to this PC, test, wipe, partition and format it. udisks2 does the hard part."""
+"""Flæsh, a USB toolkit: copy a USB drive's files to this PC, test, wipe, partition and format it.
+
+udisks2 does the privileged work, so the app itself needs no password.
+"""
 import contextlib
 import os
 import random
@@ -20,7 +23,7 @@ from gi.repository import Adw, Gio, GLib, Gtk
 UD = "org.freedesktop.UDisks2"
 BLOCK, PART, TABLE, FS, DRIVE, JOB, LUKS = (
     f"{UD}.{i}" for i in ("Block", "Partition", "PartitionTable", "Filesystem", "Drive", "Job", "Encrypted"))
-NAME, APP_ID = "USB Toolkit", "io.github.kryspe.UsbToolkit"
+NAME, APP_ID = "Flæsh", "io.github.kryspe.Flaesh"
 FORMATS = {
     "exfat": ("exFAT", "Windows, Mac and Linux"),
     "vfat": ("FAT32", "old TVs and car radios, files up to 4 GB"),

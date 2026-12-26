@@ -1,6 +1,6 @@
-# USB Toolkit
+# Flæsh
 
-A small Linux app for USB sticks and SD cards. Pick a drive, then copy its files to your PC, check that it is not a fake, wipe it, split it into partitions and format it, or do all of that in one go. No terminal, no password.
+**A USB toolkit for Linux.** Say it like "flash": /flæʃ/ is how the dictionary writes it. Pick a USB stick or SD card, then copy its files to your PC, check that it is not a fake, wipe it, split it into partitions and format it, or do all of that in one go. No terminal, no password.
 
 | | | |
 |---|---|---|
@@ -44,12 +44,12 @@ sudo apt install python3-gi gir1.2-adw-1 udisks2 rsync dosfstools exfatprogs ntf
 Then:
 
 ```sh
-git clone https://github.com/Kryspe/usb-toolkit.git
-cd usb-toolkit
+git clone https://github.com/Kryspe/flaesh.git
+cd flaesh
 ./install.sh
 ```
 
-Open **USB Toolkit** from your launcher. You can also run `./usb_toolkit.py` without installing.
+Open **Flæsh** from your launcher, typing "usb" finds it too. You can also run `./flaesh.py` without installing.
 
 ## Partitions
 
@@ -93,8 +93,8 @@ Drives up to 2 TiB get an MBR partition table, which old devices can read. Bigge
 ## Tests
 
 ```sh
-./test_usb_toolkit.py          # everything, about a minute
-./test_usb_toolkit.py wipe     # one part
+./test_flaesh.py          # everything, about a minute
+./test_flaesh.py wipe     # one part
 ```
 
 The tests never touch your disks, and talk to udisks as a normal user: anything that would bring up a password prompt fails them. They boot your own system read-only in throwaway QEMU virtual machines with emulated USB sticks, then really format, partition, copy, wipe, test and eject those. Two of the emulated drives lie about their size, in the two ways real fakes do. Needs `qemu`, `virtiofsd`, KVM and about 12 GB of free RAM, and expects the paths Arch uses.

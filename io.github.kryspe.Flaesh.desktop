@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Flæsh
+GenericName=USB flash drive toolkit
+Comment=Copy, test, wipe, partition and format USB drives and SD cards
+Exec=flaesh
+Icon=drive-removable-media
+Terminal=false
+Categories=Utility;
+Keywords=flaesh;usb;flash;drive;stick;sd;card;format;partition;wipe;erase;eject;
+StartupWMClass=io.github.kryspe.Flaesh
