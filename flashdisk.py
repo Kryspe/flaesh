@@ -1,0 +1,363 @@
+#!/usr/bin/python3
+"""Flash drive app: copy a drive's files to this PC, format it, or both. udisks2 does the privileged work."""
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from types import SimpleNamespace
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk
+
+UD = "org.freedesktop.UDisks2"
+BLOCK, PART, TABLE, FS, DRIVE = (f"{UD}.{i}" for i in ("Block", "Partition", "PartitionTable", "Filesystem", "Drive"))
+FORMATS = {
+    "exfat": ("exFAT", "Windows, Mac and Linux"),
+    "vfat": ("FAT32", "Old TVs and car radios, files up to 4 GB"),
+    "ntfs": ("NTFS", "Mainly Windows"),
+    "ext4": ("ext4", "Linux only"),
+}
+# shortcut: one label rule for every format, the strictest (FAT); split it when someone needs longer names
+LABEL = re.compile(r"[A-Za-z0-9 _-]{0,11}")
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+
+
+# --- drives -----------------------------------------------------------------
+
+def call(path, iface, method, signature="()", *args):
+    reply = bus.call_sync(UD, path, iface, method, GLib.Variant(signature, args), None,
+                          Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, GLib.MAXINT32, None)
+    return reply.unpack()
+
+
+def text(raw):
+    return bytes(raw).rstrip(b"\0").decode(errors="surrogateescape")
+
+
+def load(path, objs):
+    """One whole disk and everything on it: partitions plus unlocked encrypted volumes."""
+    block = objs[path][BLOCK]
+    drive = objs[block["Drive"]][DRIVE]
+    parts = [p for p in objs if objs[p].get(PART, {}).get("Table") == path]
+    inner = {p: b[BLOCK]["CryptoBackingDevice"] for p, b in objs.items()
+             if b.get(BLOCK, {}).get("CryptoBackingDevice", "/") in [path, *parts]}
+
+    volumes, lost = [], []
+    for p in [*(parts or [path]), *inner]:
+        b = objs[p][BLOCK]
+        if p in inner.values() or objs[p].get(PART, {}).get("IsContainer"):
+            continue  # its content is listed as a volume of its own
+        dev = os.path.basename(text(b["Device"]))
+        kind = FORMATS.get(b["IdType"], (b["IdType"] or "unknown",))[0]
+        info = f"{dev}: {kind}{f' “{b["IdLabel"]}”' if b['IdLabel'] else ''}, {GLib.format_size(b['Size'])}"
+        if b["IdUsage"] == "filesystem" and FS in objs[p]:
+            volumes.append(SimpleNamespace(path=p, dev=dev, label=b["IdLabel"], info=info,
+                                           mounts=[text(m) for m in objs[p][FS]["MountPoints"]]))
+        elif parts or b["IdUsage"]:
+            lost.append(info)
+    # A whole-disk file system can be mounted even when the disk also has partitions (ISO sticks).
+    whole = [text(m) for m in objs[path].get(FS, {}).get("MountPoints", [])] if parts else []
+    return SimpleNamespace(
+        path=path, dev=text(block["Device"]), size=block["Size"], volumes=volumes, lost=lost,
+        name=f"{drive['Vendor']} {drive['Model']}".strip() or "Drive",
+        mounts=[(path, m) for m in whole] + [(v.path, m) for v in volumes for m in v.mounts],
+        # changes whenever the stick or card is swapped, even if it gets the same /dev name
+        id=(block["Drive"], drive["Id"], drive["TimeDetected"], drive["TimeMediaDetected"], block["Size"]))
+
+
+def drives():
+    """Removable drives only. Internal disks and anything the system runs from never get in."""
+    objs = call("/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")[0]
+    found = []
+    for path, ifaces in sorted(objs.items()):
+        b = ifaces.get(BLOCK)
+        if (not b or PART in ifaces or b["Drive"] == "/" or b["HintSystem"] or not b["Size"]
+                or text(b["Device"]).startswith("/dev/sr")):
+            continue
+        d = load(path, objs)
+        if all(m.startswith(("/run/media/", "/media/", "/mnt/")) for _, m in d.mounts):
+            found.append(d)
+    return found
+
+
+# --- work (runs in a thread) ------------------------------------------------
+
+class Job:
+    def __init__(self, report):
+        self.report, self.stopped, self.rsync, self.dest = report, False, None, None
+
+    def stop(self):
+        self.stopped = True
+        if self.rsync:
+            self.rsync.terminate()
+
+    def check(self):
+        if self.stopped:
+            raise RuntimeError("Stopped. Nothing was erased.")
+
+    def copy(self, d, base):
+        """Copy every volume into a new folder. Raises unless every file made it: a format may follow."""
+        if not d.volumes:
+            raise RuntimeError("There are no readable files on this drive.")
+        if os.stat(base).st_dev in {os.stat(m).st_dev for _, m in d.mounts}:
+            raise RuntimeError("That folder is on the flash drive itself. Pick one on this PC.")
+        name = re.sub(r"[/\0]", "_", d.volumes[0].label or d.name)
+        dest = os.path.join(base, f"{name} {time.strftime('%Y-%m-%d %H-%M-%S')}")
+        os.mkdir(dest)
+        self.dest = dest
+        for v in d.volumes:
+            self.check()
+            src = v.mounts[0] if v.mounts else call(
+                v.path, FS, "Mount", "(a{sv})", {"options": GLib.Variant("s", "ro")})[0]
+            try:
+                usage, free = shutil.disk_usage(src), shutil.disk_usage(base).free
+                if usage.used > free:
+                    raise RuntimeError(f"Not enough space: {v.dev} holds {GLib.format_size(usage.used)}, "
+                                       f"this PC has {GLib.format_size(free)} free.")
+                self.rsync_volume(v, src, dest if len(d.volumes) == 1 else os.path.join(dest, v.dev))
+            finally:
+                if not v.mounts:
+                    call(v.path, FS, "Unmount", "(a{sv})", {})
+        self.report("Finishing the copy…", None)
+        os.sync()
+        return dest
+
+    def rsync_volume(self, v, src, target):
+        # lost+found is root-only and would fail every ext4 copy
+        self.rsync = subprocess.Popen(
+            ["rsync", "-rlt", "--no-inc-recursive", "--info=progress2", "--outbuf=N", "--exclude=/lost+found",
+             f"{src}/", f"{target}/"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        self.check()
+        errors = []
+        with self.rsync.stdout as out:
+            for line in out:
+                if m := re.search(r"\s(\d+)%\s", line):
+                    self.report(f"Copying {v.dev}… {m[1]} %", int(m[1]) / 100)
+                elif line.strip():
+                    errors.append(line.strip())
+        if self.rsync.wait():
+            self.check()
+            raise RuntimeError("Some files could not be copied, so nothing was erased.\n" + "\n".join(errors[:3]))
+
+    def format(self, d, fs, label):
+        self.check()
+        self.report("Formatting… do not unplug the drive", None)
+        now = next((x for x in drives() if x.id == d.id), None)
+        if not now:
+            raise RuntimeError("The drive was unplugged or swapped. Nothing was erased, pick it again.")
+        for path, _ in now.mounts:
+            call(path, FS, "Unmount", "(a{sv})", {})
+        yes = GLib.Variant("b", True)
+        # MBR is what TVs, radios and old Windows read, but it ends at 2 TiB
+        call(d.path, BLOCK, "Format", "(sa{sv})", "dos" if d.size < 2 << 40 else "gpt", {"tear-down": yes})
+        try:
+            call(d.path, TABLE, "CreatePartitionAndFormat", "(ttssa{sv}sa{sv})", 1 << 20, 0, "", "", {}, fs,
+                 {"label": GLib.Variant("s", label), "update-partition-type": yes, "take-ownership": yes})
+        except GLib.Error as e:
+            raise RuntimeError(f"The drive is erased, but creating the new file system failed. Try again.\n{why(e)}")
+
+
+def why(e):
+    if isinstance(e, GLib.Error):
+        Gio.DBusError.strip_remote_error(e)
+        return e.message
+    return str(e)
+
+
+# --- window -----------------------------------------------------------------
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        # niri floats windows that cannot be resized
+        super().__init__(application=app, title="Flash drives", resizable=False, default_width=520)
+        self.selected = self.job = self.pending = None
+        self.rows = []
+        self.formats = [f for f in FORMATS if call(
+            "/org/freedesktop/UDisks2/Manager", f"{UD}.Manager", "CanFormat", "(s)", f)[0][0]]
+        self.folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or GLib.get_home_dir()
+
+        self.list = Adw.PreferencesGroup(title="Drive")
+
+        self.copy_row = Adw.ExpanderRow(title="Copy files to this PC", show_enable_switch=True, enable_expansion=False)
+        self.folder_row = Adw.ActionRow(title="Save to", subtitle=GLib.markup_escape_text(self.folder), activatable=True)
+        self.folder_row.add_suffix(Gtk.Image(icon_name="folder-open-symbolic"))
+        self.folder_row.connect("activated", self.pick_folder)
+        self.copy_row.add_row(self.folder_row)
+
+        self.format_row = Adw.ExpanderRow(title="Format", subtitle="Erases everything on the drive",
+                                          show_enable_switch=True, enable_expansion=True, expanded=True)
+        self.fs_row = Adw.ComboRow(title="Format as", model=Gtk.StringList.new([FORMATS[f][0] for f in self.formats]))
+        self.name_row = Adw.EntryRow(title="Drive name (optional)", max_length=11)
+        self.format_row.add_row(self.fs_row)
+        self.format_row.add_row(self.name_row)
+        actions = Adw.PreferencesGroup(title="What to do")
+        actions.add(self.copy_row)
+        actions.add(self.format_row)
+
+        self.bar = Gtk.ProgressBar(visible=False)
+        self.status = Gtk.Label(wrap=True, max_width_chars=50, visible=False,
+                                accessible_role=Gtk.AccessibleRole.STATUS)
+        self.button = Gtk.Button(halign=Gtk.Align.CENTER, css_classes=["pill"])
+        self.button.connect("clicked", self.clicked)
+
+        self.form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        self.form.append(self.list)
+        self.form.append(actions)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=12, margin_bottom=24,
+                      margin_start=24, margin_end=24, width_request=470)
+        for w in (self.form, self.bar, self.status, self.button):
+            box.append(w)
+        view = Adw.ToolbarView(content=box)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+
+        self.copy_row.connect("notify::enable-expansion", self.update)
+        self.format_row.connect("notify::enable-expansion", self.update)
+        self.fs_row.connect("notify::selected", self.update)
+        self.name_row.connect("changed", self.update)
+        self.connect("close-request", self.closing)
+        bus.signal_subscribe(UD, None, None, None, None, Gio.DBusSignalFlags.NONE, self.changed)
+        self.refresh()
+
+    # one plug-in fires dozens of signals, so wait for them to settle
+    def changed(self, *_):
+        if not self.pending:
+            self.pending = GLib.timeout_add(400, self.refresh)
+
+    def refresh(self):
+        self.pending = None
+        if self.job:
+            return
+        found = drives()
+        keep = self.selected and self.selected.id
+        self.selected = next((d for d in found if d.id == keep), found[0] if len(found) == 1 else None)
+        for row in self.rows:
+            self.list.remove(row)
+        self.rows, first = [], None
+        for d in found:
+            row = Adw.ActionRow(title=f"{d.name}, {GLib.format_size(d.size)}", use_markup=False,
+                                subtitle="\n".join([v.info for v in d.volumes] + d.lost) or f"{d.dev}: empty")
+            check = Gtk.CheckButton(active=d is self.selected, group=first, valign=Gtk.Align.CENTER)
+            first = first or check
+            check.connect("toggled", self.choose, d)
+            row.add_prefix(check)
+            row.set_activatable_widget(check)
+            self.rows.append(row)
+        if not found:
+            self.rows.append(Adw.ActionRow(title="Plug in a flash drive", subtitle="It will show up here by itself"))
+        for row in self.rows:
+            self.list.add(row)
+        self.update()
+
+    def choose(self, check, d):
+        if check.get_active():
+            self.selected = d
+            self.update()
+
+    def update(self, *_):
+        copy, fmt = self.copy_row.get_enable_expansion(), self.format_row.get_enable_expansion()
+        self.fs_row.set_subtitle(FORMATS[self.formats[self.fs_row.get_selected()]][1])
+        name_ok = bool(LABEL.fullmatch(self.name_row.get_text()))
+        self.name_row.set_title("Drive name (optional)" if name_ok else "Use plain letters, digits, spaces, - and _")
+        (self.name_row.remove_css_class if name_ok else self.name_row.add_css_class)("error")
+        self.form.set_sensitive(not self.job)
+        self.button.set_label("Stop" if self.job else "Copy, then format" if copy and fmt else
+                              "Copy files" if copy else "Format")
+        self.button.set_css_classes(["pill"] if self.job else
+                                    ["pill", "destructive-action" if fmt else "suggested-action"])
+        self.button.set_sensitive(bool(self.job or self.selected and (copy or fmt) and (name_ok or not fmt)))
+
+    def pick_folder(self, _row):
+        def done(dialog, result):
+            try:
+                self.folder = dialog.select_folder_finish(result).get_path() or self.folder
+            except GLib.Error:
+                return  # cancelled
+            self.folder_row.set_subtitle(GLib.markup_escape_text(self.folder))
+        Gtk.FileDialog(title="Save files to", initial_folder=Gio.File.new_for_path(self.folder)
+                       ).select_folder(self, None, done)
+
+    def clicked(self, _button):
+        if self.job:
+            self.button.set_sensitive(False)
+            self.job.stop()
+            return
+        d, copy = self.selected, self.folder if self.copy_row.get_enable_expansion() else None
+        if not self.format_row.get_enable_expansion():
+            return self.start(d, copy, None, "")
+        fs, label = self.formats[self.fs_row.get_selected()], self.name_row.get_text().strip()
+        content = "\n".join([v.info for v in d.volumes] + d.lost) or "The drive looks empty."
+        if copy:
+            content += f"\n\nThe files are first copied to {copy}. If any file fails to copy, nothing is erased."
+            if d.lost:
+                content += "\n\nThese cannot be copied and will be lost:\n" + "\n".join(d.lost)
+        dialog = Adw.AlertDialog(heading=f"Erase {d.name}, {GLib.format_size(d.size)}?",
+                                 body=f"{content}\n\nNew format: {FORMATS[fs][0]}", default_response="cancel",
+                                 close_response="cancel")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("erase", "Copy and erase" if copy else "Erase")
+        dialog.set_response_appearance("erase", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.connect("response::erase", lambda *_: self.start(d, copy, fs, label))
+        dialog.present(self)
+
+    def start(self, d, copy, fs, label):
+        self.job = job = Job(lambda *a: GLib.idle_add(self.progress, *a))
+        self.progress("Starting…", None)
+        self.update()
+
+        def work():
+            dest = None
+            try:
+                dest = job.copy(d, copy) if copy else None
+                if fs:
+                    GLib.idle_add(self.button.set_sensitive, False)
+                    job.format(d, fs, label)
+                GLib.idle_add(self.finish, None, d, dest, fs)
+            except Exception as e:
+                where = (f"\nYour files are safe in {dest}" if dest else
+                         f"\nThe unfinished copy is in {job.dest}" if job.dest else "")
+                GLib.idle_add(self.finish, why(e) + where, d, None, fs)
+        threading.Thread(target=work).start()
+
+    def progress(self, message, fraction):
+        self.say(message)
+        self.bar.set_visible(True)
+        self.bar.set_fraction(fraction or 0)
+
+    def say(self, message, css=(), markup=False):
+        self.status.set_css_classes(list(css))
+        (self.status.set_markup if markup else self.status.set_text)(message)
+        self.status.set_visible(True)
+
+    def finish(self, error, d, dest, fs):
+        self.job = None
+        self.bar.set_visible(False)
+        self.refresh()
+        if error:
+            return self.say(error, ["error"])
+        done = []
+        if dest:
+            done.append(f'Files copied to <a href="{GLib.markup_escape_text(GLib.filename_to_uri(dest))}">'
+                        f"{GLib.markup_escape_text(dest)}</a>.")
+        if fs:
+            done.append(f"Formatted as {FORMATS[fs][0]}.")
+        if fs or not d.mounts:
+            done.append("You can unplug the drive.")
+        self.say("\n".join(done), ["success"], markup=True)
+
+    def closing(self, _window):
+        if self.job:
+            self.say("Still working. Press Stop first, or wait for the format to finish.")
+        return bool(self.job)
+
+
+if __name__ == "__main__":
+    app = Adw.Application(application_id="local.flashdisk")
+    app.connect("activate", lambda a: (a.get_active_window() or Window(a)).present())
+    app.run()
