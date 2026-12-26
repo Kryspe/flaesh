@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=USB Toolkit
+Comment=Copy, test, wipe, partition and format USB drives and SD cards
+Exec=usb-toolkit
+Icon=drive-removable-media
+Terminal=false
+Categories=Utility;
+Keywords=usb;flash;drive;stick;sd;card;format;partition;wipe;erase;eject;
+StartupWMClass=io.github.kryspe.UsbToolkit

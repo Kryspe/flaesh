@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Flash drive app: copy a drive's files to this PC, wipe, format and test it. udisks2 does the privileged work."""
+"""USB Toolkit: copy a USB drive's files to this PC, test, wipe, partition and format it. udisks2 does the hard part."""
 import contextlib
 import os
 import random
@@ -18,17 +18,19 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk
 
 UD = "org.freedesktop.UDisks2"
-BLOCK, PART, TABLE, FS, DRIVE, JOB = (
-    f"{UD}.{i}" for i in ("Block", "Partition", "PartitionTable", "Filesystem", "Drive", "Job"))
+BLOCK, PART, TABLE, FS, DRIVE, JOB, LUKS = (
+    f"{UD}.{i}" for i in ("Block", "Partition", "PartitionTable", "Filesystem", "Drive", "Job", "Encrypted"))
+NAME, APP_ID = "USB Toolkit", "io.github.kryspe.UsbToolkit"
 FORMATS = {
     "exfat": ("exFAT", "Windows, Mac and Linux"),
-    "vfat": ("FAT32", "Old TVs and car radios, files up to 4 GB"),
-    "ntfs": ("NTFS", "Mainly Windows"),
+    "vfat": ("FAT32", "old TVs and car radios, files up to 4 GB"),
+    "ntfs": ("NTFS", "mainly Windows"),
     "ext4": ("ext4", "Linux only"),
 }
 # shortcut: one label rule for every format, the strictest (FAT); split it when someone needs longer names
 LABEL = re.compile(r"[A-Za-z0-9 _-]{0,11}")
 MIB = 1 << 20
+GB, SMALLEST, MOST = 10**9, 10**8, 4  # an MBR partition table holds 4 partitions
 TEST_FILE = 256  # MiB. FAT32 cannot hold files over 4 GiB, and early checks run once per file
 bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
 
@@ -74,6 +76,7 @@ def load(path, objs):
     whole = [text(m) for m in objs[path].get(FS, {}).get("MountPoints", [])] if parts else []
     return SimpleNamespace(
         path=path, dev=text(block["Device"]), size=block["Size"], volumes=volumes, lost=lost,
+        unlocked=[*inner.values()],
         name=f"{drive['Vendor']} {drive['Model']}".strip() or "Drive",
         mounts=[(path, m) for m in whole] + [(v.path, m) for v in volumes for m in v.mounts],
         off="Eject" if drive["Ejectable"] else "PowerOff",  # powering off a card reader would take the reader away too
@@ -103,7 +106,7 @@ def stay_awake():
     try:
         _, fds = bus.call_with_unix_fd_list_sync(
             "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
-            GLib.Variant("(ssss)", ("sleep:idle", "Flash drives", "Working on a drive", "block")), None,
+            GLib.Variant("(ssss)", ("sleep:idle", NAME, "Working on a drive", "block")), None,
             Gio.DBusCallFlags.NONE, -1, None, None)
         return os.fdopen(fds.get(0))
     except GLib.Error:
@@ -123,16 +126,19 @@ def test_data(seed):
 class Job:
     def __init__(self, report):
         self.report, self.stopped, self.rsync = report, False, None
-        self.dest, self.copied, self.reported = None, False, 0
+        self.dest, self.copied, self.erased, self.reported = None, False, False, 0
 
     def stop(self):
         self.stopped = True
         if self.rsync:
             self.rsync.terminate()
 
-    def check(self, message="Nothing was erased."):
+    def state(self):
+        return "The drive is erased, format it before you use it." if self.erased else "Nothing was erased."
+
+    def check(self):
         if self.stopped:
-            raise RuntimeError(f"Stopped. {message}")
+            raise RuntimeError(f"Stopped. {self.state()}")
 
     def progress(self, what, part, started):
         if part and time.monotonic() - self.reported > 0.5:
@@ -145,7 +151,7 @@ class Job:
         if not d.volumes:
             raise RuntimeError("There are no readable files on this drive.")
         if os.stat(base).st_dev in {os.stat(m).st_dev for _, m in d.mounts}:
-            raise RuntimeError("That folder is on the flash drive itself. Pick one on this PC.")
+            raise RuntimeError("That folder is on the USB drive itself. Pick one on this PC.")
         name = re.sub(r"[/\0]", "_", d.volumes[0].label or d.name)
         dest = os.path.join(base, f"{name} {time.strftime('%Y-%m-%d %H-%M-%S')}")
         os.mkdir(dest)
@@ -186,35 +192,46 @@ class Job:
             self.check()
             raise RuntimeError("Some files could not be copied, so nothing was erased.\n" + "\n".join(errors[:3]))
 
-    def unmount(self, d, otherwise):
+    def release(self, d):
+        """Unmount and lock everything on the drive, after checking that it is still the same drive."""
         now = next((x for x in drives() if x.id == d.id), None)
         if not now:
-            raise RuntimeError(f"The drive was unplugged or swapped. {otherwise}")
+            raise RuntimeError(f"The drive was unplugged or swapped. {self.state()} Pick it again.")
         for path, _ in now.mounts:
             call(path, FS, "Unmount", "(a{sv})", {})
+        for path in now.unlocked:
+            call(path, LUKS, "Lock", "(a{sv})", {})
         return now
 
     def eject(self, d):
-        self.unmount(d, "Pick it again.")
+        self.release(d)
         with contextlib.suppress(GLib.Error):  # many sticks cannot do it, unmounted is already safe
             call(d.id[0], DRIVE, d.off, "(a{sv})", {})
 
-    def format(self, d, fs, label, wipe=False):
+    def format(self, d, parts, wipe=False):
+        """parts: (file system, name, bytes) of every partition in order. The last one takes what is left."""
         self.check()
         self.report("Formatting… do not unplug the drive", None)
-        self.unmount(d, "Nothing was erased, pick it again.")
-        yes = GLib.Variant("b", True)
+        self.release(d)
         # MBR is what TVs, radios and old Windows read, but it ends at 2 TiB
-        table, options = "dos" if d.size < 2 << 40 else "gpt", {"tear-down": yes}
+        table = "dos" if d.size < 2 << 40 else "gpt"
+        # never pass "tear-down" here: udisks then asks for the password, as it might have to edit /etc/fstab
         if wipe:
-            self.wipe(d, table, {**options, "erase": GLib.Variant("s", "zero")})
+            self.wipe(d, table, {"erase": GLib.Variant("s", "zero")})
         else:
-            call(d.path, BLOCK, "Format", "(sa{sv})", table, options)
-        try:
-            call(d.path, TABLE, "CreatePartitionAndFormat", "(ttssa{sv}sa{sv})", 1 << 20, 0, "", "", {}, fs,
-                 {"label": GLib.Variant("s", label), "update-partition-type": yes, "take-ownership": yes})
-        except GLib.Error as e:
-            raise RuntimeError(f"The drive is erased, but creating the new file system failed. Try again.\n{why(e)}")
+            call(d.path, BLOCK, "Format", "(sa{sv})", table, {})
+        self.erased = True
+        yes, start = GLib.Variant("b", True), MIB
+        for number, (fs, label, size) in enumerate(parts, 1):
+            try:
+                path = call(d.path, TABLE, "CreatePartitionAndFormat", "(ttssa{sv}sa{sv})", start,
+                            0 if number == len(parts) else size // MIB * MIB, "", "", {}, fs,
+                            {"label": GLib.Variant("s", label), "update-partition-type": yes, "take-ownership": yes})[0]
+            except GLib.Error as e:
+                raise RuntimeError(f"The drive is erased, but creating partition {number} of {len(parts)} failed. "
+                                   f"Try again.\n{why(e)}")
+            made = objects()[path][PART]
+            start = -(-(made["Offset"] + made["Size"]) // MIB) * MIB
 
     def wipe(self, d, table, options):
         """Overwrite the whole drive with zeros, then write an empty partition table."""
@@ -243,14 +260,14 @@ class Job:
         A fake drive claims more than it has: what goes past its real size is dropped or lands on older data.
         Earlier data is spot-checked after every file, so a fake "2 TB" stick is caught soon after its real size.
         """
-        volume = self.unmount(d, "The test did not run.").volumes[0].path
+        volume = self.release(d).volumes[0].path
         seed, written, problem = time.time_ns(), 0, None
 
         def mount():
             return os.path.join(call(volume, FS, "Mount", "(a{sv})", {})[0], "capacity-test")
 
         def good(n):
-            self.check("The drive is formatted, but the test did not finish.")
+            self.check()
             with open(os.path.join(folder, str(n // TEST_FILE)), "rb") as f:
                 f.seek(n % TEST_FILE * MIB)
                 return f.read(MIB) == test_data(seed + n)
@@ -264,7 +281,7 @@ class Job:
                 new = range(written, min(written + TEST_FILE, total))
                 with open(os.path.join(folder, str(written // TEST_FILE)), "wb") as f:
                     for n in new:
-                        self.check("The drive is formatted, but the test did not finish.")
+                        self.check()
                         f.write(test_data(seed + n))
                         self.progress("Testing 1 of 2, writing…", n / total, started)
                     f.flush()
@@ -306,10 +323,57 @@ def why(e):
 
 # --- window -----------------------------------------------------------------
 
+class PartitionRow(Adw.PreferencesRow):
+    """One partition to create. The last one has no size field, it takes what is left of the drive."""
+
+    def __init__(self, formats, changed, remove):
+        super().__init__(title="Partition", activatable=False)
+        self.formats = formats
+        self.entry = Gtk.Entry(placeholder_text="Name (optional)", max_length=11, width_chars=10, hexpand=True)
+        self.fs = Gtk.DropDown.new_from_strings([FORMATS[f][0] for f in formats])
+        self.gb = Gtk.SpinButton.new_with_range(SMALLEST / GB, 99999, 1)
+        self.gb.set_digits(1)
+        self.unit = Gtk.Label(label="GB")
+        self.remove = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Remove this partition",
+                                 css_classes=["flat"])
+        for widget, label in ((self.entry, "Partition name"), (self.fs, "Format as"), (self.gb, "Size in GB")):
+            widget.update_property([Gtk.AccessibleProperty.LABEL], [label])
+        self.hint = Gtk.Label(xalign=0, wrap=True, css_classes=["caption", "dim-label"])
+        line = Gtk.Box(spacing=8)
+        for w in (self.entry, self.fs, self.gb, self.unit, self.remove):
+            line.append(w)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=10, margin_bottom=10,
+                      margin_start=12, margin_end=12)
+        box.append(line)
+        box.append(self.hint)
+        self.set_child(box)
+        self.entry.connect("changed", changed)
+        self.fs.connect("notify::selected", changed)
+        self.gb.connect("value-changed", changed)
+        self.remove.connect("clicked", lambda _: remove(self))
+
+    def values(self):
+        return self.formats[self.fs.get_selected()], self.entry.get_text().strip(), round(self.gb.get_value() * GB)
+
+    def show_state(self, last, alone, left):
+        """Returns whether this partition can be created."""
+        for w in (self.gb, self.unit):
+            w.set_visible(not last)
+        self.remove.set_visible(not alone)
+        good_name = bool(LABEL.fullmatch(self.entry.get_text()))
+        fits = not last or left is None or left >= SMALLEST
+        size = f", {GLib.format_size(left)}" if last and left is not None and fits else ""
+        self.hint.set_text("For the name use plain letters, digits, spaces, - and _" if not good_name else
+                           "The partitions do not fit on this drive" if not fits else
+                           f"For {FORMATS[self.values()[0]][1]}{size}")
+        self.hint.set_css_classes(["caption", "dim-label" if good_name and fits else "error"])
+        return good_name and fits
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         # niri floats windows that cannot be resized
-        super().__init__(application=app, title="Flash drives", resizable=False, default_width=520)
+        super().__init__(application=app, title=NAME, resizable=False, default_width=520)
         self.selected = self.job = self.pending = None
         self.rows = []
         # never shown, it makes even a single drive a radio button, which cannot be unticked
@@ -329,16 +393,17 @@ class Window(Adw.ApplicationWindow):
 
         self.format_row = Adw.ExpanderRow(title="Format", subtitle="Erases everything on the drive",
                                           show_enable_switch=True, enable_expansion=True, expanded=True)
-        self.fs_row = Adw.ComboRow(title="Format as", model=Gtk.StringList.new([FORMATS[f][0] for f in self.formats]))
-        self.name_row = Adw.EntryRow(title="Drive name (optional)", max_length=11)
-        self.format_row.add_row(self.fs_row)
-        self.format_row.add_row(self.name_row)
         self.wipe_row = Adw.SwitchRow(title="Wipe completely",
                                       subtitle="Overwrites the whole drive with zeros, can take hours")
         self.format_row.add_row(self.wipe_row)
         self.test_row = Adw.SwitchRow(title="Test for fake capacity",
                                       subtitle="Fills the drive and reads it back, can take hours")
         self.format_row.add_row(self.test_row)
+        self.parts = []
+        self.add_button = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add a partition",
+                                     css_classes=["flat"])
+        self.add_button.connect("clicked", self.add_partition)
+        self.layout = Adw.PreferencesGroup(title="Partitions", header_suffix=self.add_button)
         actions = Adw.PreferencesGroup(title="What to do")
         actions.add(self.copy_row)
         actions.add(self.format_row)
@@ -352,9 +417,13 @@ class Window(Adw.ApplicationWindow):
         self.form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
         self.form.append(self.list)
         self.form.append(actions)
+        self.form.append(self.layout)
+        # small screens scroll, everyone else sees it all
+        scroller = Gtk.ScrolledWindow(child=self.form, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                      propagate_natural_height=True, max_content_height=640)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=12, margin_bottom=24,
                       margin_start=24, margin_end=24, width_request=470)
-        for w in (self.form, self.bar, self.status, self.button):
+        for w in (scroller, self.bar, self.status, self.button):
             box.append(w)
         view = Adw.ToolbarView(content=box)
         view.add_top_bar(Adw.HeaderBar())
@@ -362,13 +431,12 @@ class Window(Adw.ApplicationWindow):
 
         self.copy_row.connect("notify::enable-expansion", self.update)
         self.format_row.connect("notify::enable-expansion", self.update)
-        self.fs_row.connect("notify::selected", self.update)
-        self.name_row.connect("changed", self.update)
         self.wipe_row.connect("notify::active", self.update)
         self.test_row.connect("notify::active", self.update)
         self.connect("close-request", self.closing)
         bus.signal_subscribe(UD, None, None, None, None, Gio.DBusSignalFlags.NONE, self.changed)
         self.refresh()
+        self.add_partition()
 
     # one plug-in fires dozens of signals, so wait for them to settle
     def changed(self, *_):
@@ -399,9 +467,25 @@ class Window(Adw.ApplicationWindow):
             row.add_suffix(eject)
             self.rows.append(row)
         if not found:
-            self.rows.append(Adw.ActionRow(title="Plug in a flash drive", subtitle="It will show up here by itself"))
+            self.rows.append(Adw.ActionRow(title="Plug in a USB drive or SD card", subtitle="It will show up here by itself"))
         for row in self.rows:
             self.list.add(row)
+        self.update()
+
+    def left(self):
+        """What remains for the last partition, None without a drive."""
+        return self.selected and self.selected.size - sum(row.values()[2] for row in self.parts[:-1])
+
+    def add_partition(self, *_):
+        if self.parts and self.selected:
+            self.parts[-1].gb.set_value(max(self.left() / 2, SMALLEST) / GB)
+        self.parts.append(PartitionRow(self.formats, self.update, self.remove_partition))
+        self.layout.add(self.parts[-1])
+        self.update()
+
+    def remove_partition(self, row):
+        self.parts.remove(row)
+        self.layout.remove(row)
         self.update()
 
     def choose(self, check, d):
@@ -411,18 +495,20 @@ class Window(Adw.ApplicationWindow):
 
     def update(self, *_):
         copy, fmt = self.copy_row.get_enable_expansion(), self.format_row.get_enable_expansion()
-        self.fs_row.set_subtitle(FORMATS[self.formats[self.fs_row.get_selected()]][1])
-        name_ok = bool(LABEL.fullmatch(self.name_row.get_text()))
-        self.name_row.set_title("Drive name (optional)" if name_ok else "Use plain letters, digits, spaces, - and _")
-        (self.name_row.remove_css_class if name_ok else self.name_row.add_css_class)("error")
+        several, left = len(self.parts) > 1, self.left()
+        # a list, not a generator: every row has to refresh itself
+        layout_ok = all([row.show_state(row is self.parts[-1], not several, left) for row in self.parts])
+        self.layout.set_visible(fmt)
+        self.layout.set_description("TVs, radios and Windows before 2017 only see the first one" if several else None)
+        self.add_button.set_sensitive(bool(self.selected) and len(self.parts) < MOST)
         self.form.set_sensitive(not self.job)
-        steps = ["copy"] * copy + fmt * (["wipe"] * self.wipe_row.get_active() + ["format"] +
-                                         ["test"] * self.test_row.get_active())
+        steps = ["copy"] * copy + fmt * (["test"] * self.test_row.get_active() +
+                                         ["wipe"] * self.wipe_row.get_active() + ["format"])
         self.button.set_label("Stop" if self.job else " and ".join(
             filter(None, [", ".join(steps[:-1]), *steps[-1:]])).capitalize() or "Format")
         self.button.set_css_classes(["pill"] if self.job else
                                     ["pill", "destructive-action" if fmt else "suggested-action"])
-        self.button.set_sensitive(bool(self.job or self.selected and (copy or fmt) and (name_ok or not fmt)))
+        self.button.set_sensitive(bool(self.job or self.selected and (copy or fmt) and (layout_ok or not fmt)))
 
     def pick_folder(self, _row):
         def done(dialog, result):
@@ -442,27 +528,30 @@ class Window(Adw.ApplicationWindow):
         d, copy = self.selected, self.folder if self.copy_row.get_enable_expansion() else None
         if not self.format_row.get_enable_expansion():
             return self.start(lambda job: self.run(job, d, copy))
-        fs, label = self.formats[self.fs_row.get_selected()], self.name_row.get_text().strip()
+        parts = [row.values() for row in self.parts]
         wipe, test = self.wipe_row.get_active(), self.test_row.get_active()
         text = ["\n".join([v.info for v in d.volumes] + d.lost) or "The drive looks empty."]
         if copy:
             text.append(f"The files are first copied to {copy}. If any file fails to copy, nothing is erased.")
             if d.lost:
                 text.append("These cannot be copied and will be lost:\n" + "\n".join(d.lost))
+        if test:
+            text.append("The drive is first filled with test files and read back.")
         if wipe:
             text.append("The whole drive is overwritten, so normal recovery tools will find nothing.")
-        if test:
-            text.append("After formatting, the drive is filled with test files, read back and emptied again.")
         if wipe or test:
             text.append("This can take hours, keep the drive plugged in.")
-        text.append(f"New format: {FORMATS[fs][0]}")
+        sizes = [*(p[2] for p in parts[:-1]), self.left()]
+        text.append("New layout:\n" + "\n".join(
+            f"{FORMATS[fs][0]}{f' “{label}”' if label else ''}, {GLib.format_size(size)}"
+            for (fs, label, _), size in zip(parts, sizes)))
         dialog = Adw.AlertDialog(heading=f"{'Wipe' if wipe else 'Erase'} {d.name}, {GLib.format_size(d.size)}?",
                                  body="\n\n".join(text), default_response="cancel", close_response="cancel")
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("erase", (("copy and " if copy else "") + ("wipe" if wipe else "erase")).capitalize())
         dialog.set_response_appearance("erase", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.connect("response::erase",
-                       lambda *_: self.start(lambda job: self.run(job, d, copy, fs, label, wipe, test)))
+                       lambda *_: self.start(lambda job: self.run(job, d, copy, parts, wipe, test)))
         dialog.present(self)
 
     def eject(self, _button, d):
@@ -472,22 +561,25 @@ class Window(Adw.ApplicationWindow):
             return GLib.markup_escape_text(f"You can unplug {d.name}.")
         self.start(task)
 
-    def run(self, job, d, copy, fs=None, label="", wipe=False, test=False):
+    def run(self, job, d, copy, parts=(), wipe=False, test=False):
         """Everything one press of the button does. Runs in the thread, returns the final message as markup."""
         done = []
         if copy:
             dest = job.copy(d, copy)
             done.append(f'Files copied to <a href="{GLib.markup_escape_text(GLib.filename_to_uri(dest))}">'
                         f"{GLib.markup_escape_text(dest)}</a>.")
-        if fs:
+        if parts and test:
+            # exFAT leaves the most room for test files, whatever the final layout is
+            job.format(d, [("exfat" if "exfat" in self.formats else self.formats[0], "", 0)])
+            done.append(f"Test passed: {GLib.format_size(job.test(d))} written and read back.")
+        if parts:
             if not wipe:  # a wipe can be stopped, a format takes seconds
                 GLib.idle_add(self.button.set_sensitive, False)
-            job.format(d, fs, label, wipe)
-            done.append(f"{'Wiped and formatted' if wipe else 'Formatted'} as {FORMATS[fs][0]}.")
-            if test:
-                GLib.idle_add(self.button.set_sensitive, True)
-                done.append(f"Test passed: {GLib.format_size(job.test(d))} written and read back.")
-        done.append("You can unplug the drive." if fs or not d.mounts else
+            job.format(d, parts, wipe)
+            names = ", ".join(FORMATS[fs][0] for fs, _, _ in parts)
+            done.append(("Wiped and formatted" if wipe else "Formatted") +
+                        (f" as {names}." if len(parts) == 1 else f" into {len(parts)} partitions: {names}."))
+        done.append("You can unplug the drive." if parts or not d.mounts else
                     "Press the eject button before you unplug the drive.")
         return "\n".join(done)
 
@@ -523,7 +615,7 @@ class Window(Adw.ApplicationWindow):
         self.refresh()
         self.say(message, ["error" if failed else "success"], markup=not failed)
         if not self.is_active():
-            note = Gio.Notification.new("Flash drive: something went wrong" if failed else "Flash drive: done")
+            note = Gio.Notification.new(f"{NAME}: something went wrong" if failed else f"{NAME}: done")
             note.set_body(self.status.get_text())
             self.get_application().send_notification("finished", note)
 
@@ -534,6 +626,6 @@ class Window(Adw.ApplicationWindow):
 
 
 if __name__ == "__main__":
-    app = Adw.Application(application_id="local.flashdisk")
+    app = Adw.Application(application_id=APP_ID)
     app.connect("activate", lambda a: (a.get_active_window() or Window(a)).present())
     app.run()
