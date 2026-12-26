@@ -2,13 +2,14 @@
 """Run it: boots this system read-only in a throwaway QEMU VM with fake USB sticks and formats those."""
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-PARTS = ("vfat", "exfat", "ext4", "refusals", "encrypted", "big")
+PARTS = ["vfat", "exfat", "ext4", "wipe", "refusals", "encrypted", "big"] + ["ntfs"] * bool(shutil.which("mkfs.ntfs"))
 MAX_IMAGES = 3 << 30  # real bytes per VM. Without discard=unmap, TRIM on the 3 TB image fills the host disk
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -19,7 +20,7 @@ def sh(cmd, **kw):
 
 def vm(part, tmp):
     """Boot one VM for one part. Returns its console output, also when it hangs."""
-    images = {"stick": "4G", "big": "3T", "internal": "1G"}
+    images = {"stick": "600M" if part == "wipe" else "4G", "big": "3T", "internal": "1G"}
     for name, size in images.items():
         sh(f"truncate -s {size} {tmp}/{name}")
     fsd = subprocess.Popen(["/usr/lib/virtiofsd", f"--socket-path={tmp}/fs.sock", "--shared-dir=/", "--readonly",
@@ -33,7 +34,9 @@ def vm(part, tmp):
                  "-no-reboot", "-nic", "none", "-object", "memory-backend-memfd,id=m,size=1500M,share=on",
                  "-numa", "node,memdev=m", "-chardev", f"socket,id=c,path={tmp}/fs.sock",
                  "-device", "vhost-user-fs-pci,chardev=c,tag=host", "-device", "qemu-xhci",
-                 "-drive", f"file={tmp}/stick,format=raw,discard=unmap,if=none,id=a",
+                 # slowed down, so that a wipe takes long enough to watch and stop
+                 "-drive", f"file={tmp}/stick,format=raw,discard=unmap,if=none,id=a"
+                 + ",throttling.bps-write=150000000" * (part == "wipe"),
                  "-device", "usb-storage,drive=a,removable=on,serial=STICK",
                  "-drive", f"file={tmp}/big,format=raw,discard=unmap,if=none,id=b", "-device", "usb-storage,drive=b,serial=BIG",
                  "-drive", f"file={tmp}/internal,format=raw,if=virtio",
@@ -120,13 +123,13 @@ def guest(part):
     def sums(folder):
         return sh(f"cd '{folder}' && find . -type f -exec sha256sum {{}} + | sort")
 
-    if part in ("vfat", "exfat", "ext4"):
+    if part in ("vfat", "exfat", "ext4", "ntfs"):
         assert len(f.drives()) == 2 and not any("/vd" in d.dev for d in f.drives()), f.drives()
         ok("only the two USB drives are offered, the internal disk is not")
         job().format(stick(), part, "Foto 1")
         assert not stick().mounts
         got = sh(f"udevadm settle; blkid -p -o export {stick().dev}1").replace("\\", "").lower().split("\n")
-        ptype = {"vfat": "0xc", "exfat": "0x7", "ext4": "0x83"}[part]
+        ptype = {"vfat": "0xc", "exfat": "0x7", "ext4": "0x83", "ntfs": "0x7"}[part]
         assert {f"type={part}", "label=foto 1", f"part_entry_type={ptype}"} <= set(got), got
         ok(f"{part}: formatted, labelled, right partition type")
         m = mount()
@@ -144,6 +147,47 @@ def guest(part):
         job().format(stick(), "exfat", "")
         assert not stick().volumes[0].label
         ok(f"{part}: reformatted while mounted")
+
+    elif part == "wipe":
+        secret = b"TAJNY-SOUBOR"
+
+        def leftovers():
+            """How often the secret is still on the raw drive, and whether its last MiB is dirty."""
+            with open(stick().dev, "rb") as raw:
+                found, tail = 0, b""
+                while chunk := raw.read(1 << 20):
+                    found, tail = found + chunk.count(secret), chunk
+            return found, any(tail)
+
+        def soil():
+            job().format(stick(), "exfat", "")
+            m = mount()
+            with open(f"{m}/secret", "wb") as out:
+                out.write(secret * 2_000_000)
+            unmount()
+            with open(stick().dev, "r+b") as raw:
+                raw.seek(-(1 << 20), 2)
+                raw.write(b"x" * (1 << 20))
+
+        soil()
+        job().format(stick(), "exfat", "")
+        assert leftovers()[0] > 1_000_000, "the control must find the files after a normal format"
+        ok("control: a normal format leaves the old file readable on the raw drive")
+        j, seen = job(), []
+        j.report = lambda msg, fraction: seen.append((msg, fraction))
+        j.format(stick(), "exfat", "Cista", wipe=True)
+        assert leftovers() == (0, False), leftovers()
+        assert any(fraction and "left" in msg for msg, fraction in seen), seen
+        assert stick().volumes[0].label.lower() == "cista"
+        os.listdir(mount())
+        unmount()
+        ok(f"a wipe leaves nothing, first to last byte, and the drive works after ({seen[1][0]})")
+        soil()
+        j = job()
+        j.report = lambda msg, fraction: fraction and j.stop()
+        refuses("The wipe did not finish", j.format, stick(), "exfat", "", True)
+        job().format(stick(), "exfat", "")
+        ok("Stop during a wipe says it did not finish, and the drive can be formatted again")
 
     elif part == "refusals":
         job().format(stick(), "ext4", "")

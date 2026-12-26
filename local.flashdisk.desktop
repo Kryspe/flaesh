@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Flash drives
+Comment=Format or wipe a flash drive, or copy its files to this PC
+Exec=flashdisk
+Icon=drive-removable-media
+Terminal=false
+Categories=Utility;
+Keywords=usb;format;flash;sd;
+StartupWMClass=local.flashdisk
