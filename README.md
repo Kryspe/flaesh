@@ -28,17 +28,17 @@ A format is only offered when its tool is installed.
 
 ## Install
 
-You need Python 3.12+, GTK 4, libadwaita 1.5+, udisks2 and rsync.
+You need GTK 4.10+, libadwaita 1.5+, udisks2 and rsync, and Rust 1.92+ to build it.
 
 ```sh
 # Arch, CachyOS
-sudo pacman -S --needed python-gobject libadwaita udisks2 rsync dosfstools exfatprogs ntfsprogs
+sudo pacman -S --needed rust libadwaita udisks2 rsync dosfstools exfatprogs ntfsprogs
 
 # Fedora (untested)
-sudo dnf install python3-gobject libadwaita udisks2 rsync dosfstools exfatprogs ntfsprogs
+sudo dnf install cargo gcc libadwaita-devel udisks2 rsync dosfstools exfatprogs ntfsprogs
 
-# Debian, Ubuntu (untested)
-sudo apt install python3-gi gir1.2-adw-1 udisks2 rsync dosfstools exfatprogs ntfs-3g
+# Debian, Ubuntu (untested, get Rust from https://rustup.rs if theirs is too old)
+sudo apt install cargo libadwaita-1-dev udisks2 rsync dosfstools exfatprogs ntfs-3g
 ```
 
 Then:
@@ -49,7 +49,9 @@ cd flaesh
 ./install.sh
 ```
 
-Open **Flæsh** from your launcher, typing "usb" finds it too. You can also run `./flaesh.py` without installing.
+The first build takes a minute or two.
+
+Open **Flæsh** from your launcher, typing "usb" finds it too. You can also run `cargo run --release` without installing.
 
 ## Partitions
 
@@ -86,18 +88,18 @@ For a command line tool that does this job, see [F3](https://github.com/AltraMay
 
 ## How it works
 
-One Python file. [udisks2](https://storaged.org/doc/udisks2-api/latest/), the service that desktop file managers use too, does the privileged work, and `rsync` does the copying. That is why it never asks for a password: by default the logged-in user may format removable drives, but not system disks.
+Written in Rust: `src/lib.rs` finds the drives and does the work, `src/window.rs` is the window. [udisks2](https://storaged.org/doc/udisks2-api/latest/), the service that desktop file managers use too, does the privileged work, and `rsync` does the copying. That is why it never asks for a password: by default the logged-in user may format removable drives, but not system disks.
 
 Drives up to 2 TiB get an MBR partition table, which old devices can read. Bigger ones get GPT.
 
 ## Tests
 
 ```sh
-./test_flaesh.py          # everything, about a minute
-./test_flaesh.py wipe     # one part
+cargo test                       # everything, about a minute
+cargo test --test vm -- wipe     # one part
 ```
 
-The tests never touch your disks, and talk to udisks as a normal user: anything that would bring up a password prompt fails them. They boot your own system read-only in throwaway QEMU virtual machines with emulated USB sticks, then really format, partition, copy, wipe, test and eject those. Two of the emulated drives lie about their size, in the two ways real fakes do. Needs `qemu`, `virtiofsd`, KVM and about 12 GB of free RAM, and expects the paths Arch uses.
+The tests never touch your disks, and talk to udisks as a normal user: anything that would bring up a password prompt fails them. They boot your own system read-only in throwaway QEMU virtual machines with emulated USB sticks, then really format, partition, copy, wipe, test and eject those. One part clicks through the real window on a hidden display. Two of the emulated drives lie about their size, in the two ways real fakes do. Needs `qemu`, `virtiofsd`, KVM and about 12 GB of free RAM, and expects the paths Arch uses.
 
 **Status:** new. Tested this way on CachyOS, but hardly on real drives yet, so try it first on a stick you do not need.
 

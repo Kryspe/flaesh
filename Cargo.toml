@@ -1,0 +1,25 @@
+[package]
+name = "flaesh"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "A USB toolkit for Linux: copy, test, wipe, partition and format USB drives and SD cards"
+repository = "https://github.com/Kryspe/flaesh"
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5", "gtk_v4_10"] }
+libc = "0.2"
+
+# boots virtual machines, see README
+[[test]]
+name = "vm"
+harness = false
+
+# the capacity test makes gigabytes of test data, without this `cargo test` takes minutes
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = true
